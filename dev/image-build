@@ -5,6 +5,8 @@
 # Runs a Packer build for this site with teed output while still preseverting
 # default prompt behaviour on Ctrl+C
 
+# TODO: need to add stuff to the manifest
+
 # Usage:
 #   ./image-build.sh BUILD
  
@@ -19,22 +21,28 @@ fi
 BUILD="$1"
 VAR_FILE="environments/site/${BUILD}.pkrvars.hcl"
 LOG_FILE="environments/site/${BUILD}.build.log"
+MANIFEST_FILE="environments/site/${BUILD}.manifest.json"
 PACKER_BIN="${PACKER_BIN:-packer}"
 PACKER_ON_ERROR="${PACKER_ON_ERROR:-ask}"
+
+# ensure manifest file is never stale:
+rm -f "$MANIFEST_FILE"
 
 # build the image:
 "$PACKER_BIN" init packer/openstack.pkr.hcl
 "$PACKER_BIN" build -color=false -on-error="$PACKER_ON_ERROR" \
-    -var-file=environments/site/common.pkrvars.hcl \
     -var-file="$VAR_FILE" \
+    -var "manifest_output_path=$MANIFEST_FILE" \
     packer/openstack.pkr.hcl | (trap '' INT; tee "$LOG_FILE")
 
-# set properties:
-IMAGE_ID=$(awk '/An image was created:/ {id=$NF} END {print id}' "$LOG_FILE")
+# get the image ID:
+IMAGE_ID=$(jq -r .builds[-1].artifact_id "$MANIFEST_FILE")
 if [ -z "$IMAGE_ID" ]; then
-    echo "Could not find image ID in $LOG_FILE" >&2
+    echo "Could not find image ID in $MANIFEST_FILE" >&2
     exit 1
 fi
+
+# set image properties:
 dev/image-set-properties.sh $IMAGE_ID
 
 echo "done."
