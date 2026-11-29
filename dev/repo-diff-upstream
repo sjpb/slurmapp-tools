@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-repo-diff-upstream TAG
+repo-diff-upstream [TAG]
 
 Report files which differ from the upstream TAG and collapse diffs of files identical
 to upstream.
 
 Run in a site fork after merging an upstream release tag and committing the
-merge. This compares the committed HEAD with TAG and:
+merge. If TAG is not given, the nearest tag matching 'v*' reachable from HEAD
+is used (via `git describe`); check the first line of the report to confirm it
+is the tag you merged. This compares the committed HEAD with TAG and:
 
 1. Updates .gitattributes so that files identical to TAG are marked as
    generated, which means GitHub and GitLab collapse their diffs by default in
@@ -36,6 +38,7 @@ BEGIN = "# BEGIN repo-check-update - generated, do not edit this block"
 END = "# END repo-check-update"
 GITATTRIBUTES = ".gitattributes"
 SHARED_PATHS_FILE = ".shared-paths"
+TAG_PATTERN = "v*"
 
 
 def die(msg):
@@ -58,6 +61,16 @@ def git(*args, check=True):
 
 def decode(b):
     return b.decode("utf-8", errors="surrogateescape")
+
+
+def find_tag():
+    """Return the nearest tag matching TAG_PATTERN reachable from HEAD."""
+    proc = git("describe", "--tags", "--abbrev=0", "--match", TAG_PATTERN,
+               "HEAD", check=False)
+    if proc.returncode != 0:
+        die("no tag matching '%s' found in HEAD's history; pass TAG explicitly "
+            "(have upstream tags been fetched?)" % TAG_PATTERN)
+    return decode(proc.stdout).strip()
 
 
 def ls_tree(rev):
@@ -168,20 +181,28 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("tag", help="the upstream tag merged, e.g. v2.24")
+    ap.add_argument("tag", nargs="?",
+                    help="the upstream tag merged, e.g. v2.24 (default: "
+                         "nearest '%s' tag reachable from HEAD)" % TAG_PATTERN)
     ap.add_argument("--diff", action="store_true",
                     help="also print the full diff of files differing from TAG")
     args = ap.parse_args()
 
     os.chdir(decode(git("rev-parse", "--show-toplevel").stdout).strip())
 
+    if git("rev-parse", "--verify", "--quiet", "MERGE_HEAD",
+           check=False).returncode == 0:
+        die("a merge is in progress; resolve and commit it first")
+
+    tag_source = "given"
+    if args.tag is None:
+        args.tag = find_tag()
+        tag_source = "from git describe"
+
     if git("rev-parse", "--verify", "--quiet", args.tag + "^{commit}",
            check=False).returncode != 0:
         die("'%s' is not a known commit; have upstream tags been fetched?"
             % args.tag)
-    if git("rev-parse", "--verify", "--quiet", "MERGE_HEAD",
-           check=False).returncode == 0:
-        die("a merge is in progress; resolve and commit it first")
     if git("merge-base", "--is-ancestor", args.tag, "HEAD",
            check=False).returncode != 0:
         die("%s is not an ancestor of HEAD; merge it first" % args.tag)
@@ -224,12 +245,14 @@ def main():
     def short(rev):
         return decode(git("rev-parse", "--short", rev).stdout).strip()
 
-    print("Compared HEAD (%s) with %s (%s)" % (short("HEAD"), args.tag,
-                                              short(args.tag)))
+    print("Compared HEAD (%s) with %s (%s, %s)" % (short("HEAD"), args.tag,
+                                                  short(args.tag), tag_source))
     print("Shared paths from %s: %s" % (SHARED_PATHS_FILE,
                                         ", ".join(patterns) or "(none)"))
     print()
     print("Files which differ from %s: %d" % (args.tag, len(differing)))
+    if differing:
+        print("(view with: git diff %s HEAD -- PATH)" % args.tag)
     for status, path, shared in sorted(differing, key=lambda x: x[1]):
         print("  %s  %s%s" % (status, path, "   [shared]" if shared else ""))
     print()
@@ -237,6 +260,8 @@ def main():
           % (len(collapsed), args.tag, len(entries)))
     print("Not collapsed (shared, identical to %s): %d files"
           % (args.tag, len(shared_identical)))
+    for path in sorted(shared_identical):
+        print("  %s" % path)
 
     if changed:
         with open(GITATTRIBUTES, "w", encoding="utf-8", newline="") as f:
