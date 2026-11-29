@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""
+repo-diff-upstream TAG
+
+Report files which differ from the upstream TAG and collapse diffs of files identical
+to upstream.
+
+Run in a site fork after merging an upstream release tag and committing the
+merge. This compares the committed HEAD with TAG and:
+
+1. Updates .gitattributes so that files identical to TAG are marked as
+   generated, which means GitHub and GitLab collapse their diffs by default in
+   PRs/MRs (via the `linguist-generated` and `gitlab-generated` attributes
+   respectively). Diffs are never collapsed for files present upstream but which
+   sites are expected to edit (e.g. `environments/site/`), as defined in
+   `.shared-paths`.
+
+2. Reports every file which exists at the upstream TAG but has been modified,
+   deleted or changed type in HEAD. Files which only exist in HEAD (i.e. site
+   additions) are not reported. The shared paths list does not affect this
+   reporting.
+
+`.shared-paths` format: One path per line relative to the repo root, '#'
+comments allowed. Each path is matched literally (no globs) and is either a
+file or a directory (meaning everything under it) with a trailing slash.
+
+Exit codes: 0 ok, 2 error.
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+ATTRS = "linguist-generated=true gitlab-generated"
+BEGIN = "# BEGIN repo-check-update - generated, do not edit this block"
+END = "# END repo-check-update"
+GITATTRIBUTES = ".gitattributes"
+SHARED_PATHS_FILE = ".shared-paths"
+
+
+def die(msg):
+    print("repo-check-update: error: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def warn(msg):
+    print("repo-check-update: warning: " + msg, file=sys.stderr)
+
+
+def git(*args, check=True):
+    proc = subprocess.run(["git"] + list(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and proc.returncode != 0:
+        die("git %s failed:\n%s" % (" ".join(args),
+                                    proc.stderr.decode(errors="replace").strip()))
+    return proc
+
+
+def decode(b):
+    return b.decode("utf-8", errors="surrogateescape")
+
+
+def ls_tree(rev):
+    """Return {path: (mode, sha)} for every file (blob/symlink/submodule) in rev."""
+    out = git("ls-tree", "-r", "-z", "--full-tree", rev).stdout
+    entries = {}
+    for rec in out.split(b"\0"):
+        if not rec:
+            continue
+        meta, path = rec.split(b"\t", 1)
+        mode, _type, sha = meta.split(b" ")
+        entries[decode(path)] = (decode(mode), decode(sha))
+    return entries
+
+
+def load_shared_paths(head):
+    proc = git("show", "HEAD:%s" % SHARED_PATHS_FILE, check=False)
+    if proc.returncode != 0:
+        die("%s not found in HEAD" % SHARED_PATHS_FILE)
+    shared = []
+    for n, line in enumerate(decode(proc.stdout).splitlines(), 1):
+        line = line.split("#", 1)[0].strip().lstrip("/")
+        if not line:
+            continue
+        if not line.endswith("/") and any(p.startswith(line + "/") for p in head):
+            die("%s line %d: '%s' is a directory; directories must end in '/'"
+                % (SHARED_PATHS_FILE, n, line))
+        shared.append(line)
+    return shared
+
+
+def is_shared(path, shared_paths):
+    """Directory entries (ending in '/') match everything under them; other
+    entries match that exact file."""
+    return any(path.startswith(p) if p.endswith("/") else path == p
+               for p in shared_paths)
+
+
+def kind(mode):
+    """Coarse file type, to distinguish type changes from content changes."""
+    return {"120000": "symlink", "160000": "submodule"}.get(mode, "file")
+
+
+def gitattr_pattern(path, is_dir):
+    # Escape glob metacharacters so the path matches literally.
+    esc = "".join("\\" + c if c in "\\*?[" else c for c in path)
+    pat = "/" + esc + ("/**" if is_dir else "")
+    if any(c.isspace() or c == '"' or ord(c) < 32 for c in pat):
+        # gitattributes accepts C-style quoted patterns.
+        pat = '"' + (pat.replace("\\", "\\\\").replace('"', '\\"')
+                     .replace("\t", "\\t").replace("\n", "\\n")) + '"'
+    return pat
+
+
+def build_entries(collapsed, head_paths):
+    """Compress collapsed files into /dir/** entries where every file in HEAD
+    under that directory is collapsed; otherwise list files individually."""
+    total, hits = {}, {}
+    for counts, paths in ((total, head_paths), (hits, collapsed)):
+        for p in paths:
+            parts = p.split("/")
+            for i in range(1, len(parts)):
+                d = "/".join(parts[:i])
+                counts[d] = counts.get(d, 0) + 1
+    entries = set()
+    for p in collapsed:
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            d = "/".join(parts[:i])
+            if hits.get(d) == total[d]:
+                entries.add((d, True))
+                break
+        else:
+            entries.add((p, False))
+    return sorted(entries)
+
+
+def render_block(tag, entries):
+    lines = [BEGIN,
+             "# Files identical to upstream %s, collapsed in PR/MR diffs." % tag,
+             "# Regenerate with: repo-check-update <tag>"]
+    lines += ["%s %s" % (gitattr_pattern(p, d), ATTRS) for p, d in entries]
+    lines.append(END)
+    return "\n".join(lines) + "\n"
+
+
+def splice(existing, block):
+    """Replace the generated block in existing .gitattributes content, keeping
+    anything outside it; append the block if there is none."""
+    lines = existing.splitlines(keepends=True)
+    if any(l.startswith(("<<<<<<<", ">>>>>>>")) for l in lines):
+        die("%s contains merge conflict markers; resolve them (taking either "
+            "side's generated block) and rerun" % GITATTRIBUTES)
+    starts = [i for i, l in enumerate(lines) if l.rstrip("\n") == BEGIN]
+    ends = [i for i, l in enumerate(lines) if l.rstrip("\n") == END]
+    if not starts and not ends:
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        return existing + ("\n" if existing else "") + block
+    if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0]:
+        die("could not find a single well-formed generated block in %s"
+            % GITATTRIBUTES)
+    return "".join(lines[:starts[0]]) + block + "".join(lines[ends[0] + 1:])
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("tag", help="the upstream tag merged, e.g. v2.24")
+    ap.add_argument("--diff", action="store_true",
+                    help="also print the full diff of files differing from TAG")
+    args = ap.parse_args()
+
+    os.chdir(decode(git("rev-parse", "--show-toplevel").stdout).strip())
+
+    if git("rev-parse", "--verify", "--quiet", args.tag + "^{commit}",
+           check=False).returncode != 0:
+        die("'%s' is not a known commit; have upstream tags been fetched?"
+            % args.tag)
+    if git("rev-parse", "--verify", "--quiet", "MERGE_HEAD",
+           check=False).returncode == 0:
+        die("a merge is in progress; resolve and commit it first")
+    if git("merge-base", "--is-ancestor", args.tag, "HEAD",
+           check=False).returncode != 0:
+        die("%s is not an ancestor of HEAD; merge it first" % args.tag)
+
+    dirty = [l for l in decode(git("status", "--porcelain", "-z",
+                                   "--untracked-files=no").stdout).split("\0")
+             if l and l[3:] != GITATTRIBUTES]
+    if dirty:
+        warn("uncommitted changes to tracked files are ignored; "
+             "results reflect HEAD")
+
+    upstream = ls_tree(args.tag)
+    head = ls_tree("HEAD")
+    patterns = load_shared_paths(head)
+
+    collapsed, shared_identical, differing = [], [], []
+    for path, (mode, sha) in upstream.items():
+        shared = is_shared(path, patterns)
+        if path not in head:
+            differing.append(("D", path, shared))
+        elif head[path] == (mode, sha):
+            if path == GITATTRIBUTES:
+                continue
+            (shared_identical if shared else collapsed).append(path)
+        elif kind(head[path][0]) != kind(mode):
+            differing.append(("T", path, shared))
+        else:
+            differing.append(("M", path, shared))
+
+    entries = build_entries(collapsed, head.keys())
+    block = render_block(args.tag, entries)
+    existing = ""
+    if os.path.exists(GITATTRIBUTES):
+        with open(GITATTRIBUTES, encoding="utf-8", newline="") as f:
+            existing = f.read()
+    new = splice(existing, block)
+    changed = new != existing
+
+    # --- report ---
+    def short(rev):
+        return decode(git("rev-parse", "--short", rev).stdout).strip()
+
+    print("Compared HEAD (%s) with %s (%s)" % (short("HEAD"), args.tag,
+                                              short(args.tag)))
+    print("Shared paths from %s: %s" % (SHARED_PATHS_FILE,
+                                        ", ".join(patterns) or "(none)"))
+    print()
+    print("Files which differ from %s: %d" % (args.tag, len(differing)))
+    for status, path, shared in sorted(differing, key=lambda x: x[1]):
+        print("  %s  %s%s" % (status, path, "   [shared]" if shared else ""))
+    print()
+    print("Collapsed in PR/MR diffs: %d files identical to %s (%d entries)"
+          % (len(collapsed), args.tag, len(entries)))
+    print("Not collapsed (shared, identical to %s): %d files"
+          % (args.tag, len(shared_identical)))
+
+    if changed:
+        with open(GITATTRIBUTES, "w", encoding="utf-8", newline="") as f:
+            f.write(new)
+        print("%s: updated - commit it with this change" % GITATTRIBUTES)
+    else:
+        print("%s: unchanged" % GITATTRIBUTES)
+
+    if args.diff and differing:
+        print()
+        sys.stdout.flush()
+        subprocess.run(["git", "--no-pager", "diff", "--no-renames",
+                        "--diff-filter=MDT", args.tag, "HEAD", "--"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:  # e.g. output piped to head
+        sys.exit(0)
