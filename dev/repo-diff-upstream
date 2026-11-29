@@ -19,8 +19,10 @@ is the tag you merged. This compares the committed HEAD with TAG and:
 
 2. Reports every file which exists at the upstream TAG but has been modified,
    deleted or changed type in HEAD. Files which only exist in HEAD (i.e. site
-   additions) are not reported. The shared paths list does not affect this
-   reporting.
+   additions) are not reported. The shared paths list does not affect which
+   files are reported. For files not under shared paths, the most recent
+   site commit touching the file (i.e. one not in TAG's history) is shown,
+   with a count of any others.
 
 `.shared-paths` format: One path per line relative to the repo root, '#'
 comments allowed. Each path is matched literally (no globs) and is either a
@@ -39,6 +41,7 @@ END = "# END repo-check-update"
 GITATTRIBUTES = ".gitattributes"
 SHARED_PATHS_FILE = ".shared-paths"
 TAG_PATTERN = "v*"
+SUBJECT_MAX = 40
 
 
 def die(msg):
@@ -107,6 +110,25 @@ def is_shared(path, shared_paths):
     entries match that exact file."""
     return any(path.startswith(p) if p.endswith("/") else path == p
                for p in shared_paths)
+
+
+def site_commits(tag, path):
+    """Return ['<short sha> <subject>', ...], newest first, for commits which
+    touched path and are not in upstream TAG's history."""
+    out = git("--literal-pathspecs", "log", "--format=%h %s",
+              "%s..HEAD" % tag, "--", path).stdout
+    return decode(out).splitlines()
+
+
+def commit_summary(commits):
+    """Summarise the most recent commit, plus a count of any others."""
+    if not commits:
+        return "(no site commits found)"
+    sha, _, subject = commits[0].partition(" ")
+    if len(subject) > SUBJECT_MAX:
+        subject = subject[:SUBJECT_MAX - 3] + "..."
+    more = ", +%d" % (len(commits) - 1) if len(commits) > 1 else ""
+    return "(%s %s%s)" % (sha, subject, more)
 
 
 def kind(mode):
@@ -253,8 +275,13 @@ def main():
     print("Files which differ from %s: %d" % (args.tag, len(differing)))
     if differing:
         print("(view with: git diff %s HEAD -- PATH)" % args.tag)
+        print("(history:   git log --format='%%h %%s' %s..HEAD -- PATH)"
+              % args.tag)
+        width = max(len(path) for _, path, _ in differing)
     for status, path, shared in sorted(differing, key=lambda x: x[1]):
-        print("  %s  %s%s" % (status, path, "   [shared]" if shared else ""))
+        info = ("[shared]" if shared
+                else commit_summary(site_commits(args.tag, path)))
+        print("  %s  %-*s   %s" % (status, width, path, info))
     print()
     print("Collapsed in PR/MR diffs: %d files identical to %s (%d entries)"
           % (len(collapsed), args.tag, len(entries)))
