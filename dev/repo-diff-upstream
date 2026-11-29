@@ -274,9 +274,10 @@ def main():
     print()
     print("Files which differ from %s: %d" % (args.tag, len(differing)))
     if differing:
-        print("(view with: git diff %s HEAD -- PATH)" % args.tag)
-        print("(history:   git log --format='%%h %%s' %s..HEAD -- PATH)"
+        print("  (view   : git diff %s HEAD -- PATH)" % args.tag)
+        print("  (history: git log --format='%%h %%s' %s..HEAD -- PATH)"
               % args.tag)
+        print("  (reset  : git checkout %s -- PATH)" % args.tag)
         width = max(len(path) for _, path, _ in differing)
     for status, path, shared in sorted(differing, key=lambda x: x[1]):
         info = ("[shared]" if shared
