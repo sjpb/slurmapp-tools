@@ -20,9 +20,8 @@ is the tag you merged. This compares the committed HEAD with TAG and:
 2. Reports every file which exists at the upstream TAG but has been modified,
    deleted or changed type in HEAD. Files which only exist in HEAD (i.e. site
    additions) are not reported. The shared paths list does not affect which
-   files are reported. For files not under shared paths, the most recent
-   site commit touching the file (i.e. one not in TAG's history) is shown,
-   with a count of any others.
+   files are reported. The most recent site commit touching the file (i.e. one
+   not in TAG's history) is shown, with a count of any others.
 
 `.shared-paths` format: One path per line relative to the repo root, '#'
 comments allowed. Each path is matched literally (no globs) and is either a
@@ -115,7 +114,7 @@ def is_shared(path, shared_paths):
 def site_commits(tag, path):
     """Return ['<short sha> <subject>', ...], newest first, for commits which
     touched path and are not in upstream TAG's history."""
-    out = git("--literal-pathspecs", "log", "--format=%h %s",
+    out = git("--literal-pathspecs", "log",  "--format=%h %s",
               "%s..HEAD" % tag, "--", path).stdout
     return decode(out).splitlines()
 
@@ -274,15 +273,16 @@ def main():
     print()
     print("Files which differ from %s: %d" % (args.tag, len(differing)))
     if differing:
+        print("  (status : M/D/T modified/deleted/type-change; S: shared; path; last site commit, +N others)")
         print("  (view   : git diff %s HEAD -- PATH)" % args.tag)
         print("  (history: git log --format='%%h %%s' %s..HEAD -- PATH)"
               % args.tag)
         print("  (reset  : git checkout %s -- PATH)" % args.tag)
         width = max(len(path) for _, path, _ in differing)
     for status, path, shared in sorted(differing, key=lambda x: x[1]):
-        info = ("[shared]" if shared
-                else commit_summary(site_commits(args.tag, path)))
-        print("  %s  %-*s   %s" % (status, width, path, info))
+        info = commit_summary(site_commits(args.tag, path))
+        print("  %s  %s  %-*s   %s" % (status, "S" if shared else " ",
+                                        width, path, info))
     print()
     print("Collapsed in PR/MR diffs: %d files identical to %s (%d entries)"
           % (len(collapsed), args.tag, len(entries)))
