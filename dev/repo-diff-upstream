@@ -2,26 +2,24 @@
 """
 repo-diff-upstream [TAG]
 
-Report files which differ from the upstream TAG and collapse diffs of files identical
-to upstream.
+Report upstream-owned files which differ from the upstream TAG and collapse
+diffs of files identical to upstream.
 
 Run in a site fork after merging an upstream release tag and committing the
 merge. If TAG is not given, the nearest tag matching 'v*' reachable from HEAD
-is used (via `git describe`); check the first line of the report to confirm it
-is the tag you merged. This compares the committed HEAD with TAG and:
+is used. This compares the committed HEAD with TAG and:
 
 1. Updates .gitattributes so that files identical to TAG are marked as
    generated, which means GitHub and GitLab collapse their diffs by default in
    PRs/MRs (via the `linguist-generated` and `gitlab-generated` attributes
-   respectively). Diffs are never collapsed for files present upstream but which
-   sites are expected to edit (e.g. `environments/site/`), as defined in
+   respectively). Diffs are never collapsed for shared files, i.e. files
+   present upstream but which sites are expected to edit, as defined in
    `.shared-paths`.
 
-2. Reports every file which exists at the upstream TAG but has been modified,
-   deleted or changed type in HEAD. Files which only exist in HEAD (i.e. site
-   additions) are not reported. The shared paths list does not affect which
-   files are reported. The most recent site commit touching the file (i.e. one
-   not in TAG's history) is shown, with a count of any others.
+2. Reports every upstream-owned file (i.e. present at TAG and not shared)
+   which has been modified, deleted or changed type in HEAD. Files which only
+   exist in HEAD (i.e. site additions) are not reported. Shared files which
+   differ are only counted.
 
 `.shared-paths` format: One path per line relative to the repo root, '#'
 comments allowed. Each path is matched literally (no globs) and is either a
@@ -34,22 +32,23 @@ import os
 import subprocess
 import sys
 
+PROG = "repo-diff-upstream"
 ATTRS = "linguist-generated=true gitlab-generated"
-BEGIN = "# BEGIN repo-check-update - generated, do not edit this block"
-END = "# END repo-check-update"
+BEGIN = "# BEGIN %s - generated, do not edit this block" % PROG
+END = "# END %s" % PROG
 GITATTRIBUTES = ".gitattributes"
 SHARED_PATHS_FILE = ".shared-paths"
 TAG_PATTERN = "v*"
-SUBJECT_MAX = 40
+STATUS = {"M": "Modified", "D": "Deleted", "T": "Type changed"}
 
 
 def die(msg):
-    print("repo-check-update: error: " + msg, file=sys.stderr)
+    print("%s: error: %s" % (PROG, msg), file=sys.stderr)
     sys.exit(2)
 
 
 def warn(msg):
-    print("repo-check-update: warning: " + msg, file=sys.stderr)
+    print("%s: warning: %s" % (PROG, msg), file=sys.stderr)
 
 
 def git(*args, check=True):
@@ -65,6 +64,10 @@ def decode(b):
     return b.decode("utf-8", errors="surrogateescape")
 
 
+def plural(n, singular, plural_):
+    return "%d %s" % (n, singular if n == 1 else plural_)
+
+
 def find_tag():
     """Return the nearest tag matching TAG_PATTERN reachable from HEAD."""
     proc = git("describe", "--tags", "--abbrev=0", "--match", TAG_PATTERN,
@@ -73,6 +76,12 @@ def find_tag():
         die("no tag matching '%s' found in HEAD's history; pass TAG explicitly "
             "(have upstream tags been fetched?)" % TAG_PATTERN)
     return decode(proc.stdout).strip()
+
+
+def branch_name():
+    """Return the current branch name, or 'HEAD' if detached."""
+    proc = git("symbolic-ref", "--short", "-q", "HEAD", check=False)
+    return decode(proc.stdout).strip() if proc.returncode == 0 else "HEAD"
 
 
 def ls_tree(rev):
@@ -109,25 +118,6 @@ def is_shared(path, shared_paths):
     entries match that exact file."""
     return any(path.startswith(p) if p.endswith("/") else path == p
                for p in shared_paths)
-
-
-def site_commits(tag, path):
-    """Return ['<short sha> <subject>', ...], newest first, for commits which
-    touched path and are not in upstream TAG's history."""
-    out = git("--literal-pathspecs", "log",  "--format=%h %s",
-              "%s..HEAD" % tag, "--", path).stdout
-    return decode(out).splitlines()
-
-
-def commit_summary(commits):
-    """Summarise the most recent commit, plus a count of any others."""
-    if not commits:
-        return "(no site commits found)"
-    sha, _, subject = commits[0].partition(" ")
-    if len(subject) > SUBJECT_MAX:
-        subject = subject[:SUBJECT_MAX - 3] + "..."
-    more = ", +%d" % (len(commits) - 1) if len(commits) > 1 else ""
-    return "(%s %s%s)" % (sha, subject, more)
 
 
 def kind(mode):
@@ -172,7 +162,7 @@ def build_entries(collapsed, head_paths):
 def render_block(tag, entries):
     lines = [BEGIN,
              "# Files identical to upstream %s, collapsed in PR/MR diffs." % tag,
-             "# Regenerate with: repo-check-update <tag>"]
+             "# Regenerate with: %s [TAG]" % PROG]
     lines += ["%s %s" % (gitattr_pattern(p, d), ATTRS) for p, d in entries]
     lines.append(END)
     return "\n".join(lines) + "\n"
@@ -206,7 +196,8 @@ def main():
                     help="the upstream tag merged, e.g. v2.24 (default: "
                          "nearest '%s' tag reachable from HEAD)" % TAG_PATTERN)
     ap.add_argument("--diff", action="store_true",
-                    help="also print the full diff of files differing from TAG")
+                    help="also print the full diff of all files differing "
+                         "from TAG, including shared files")
     args = ap.parse_args()
 
     os.chdir(decode(git("rev-parse", "--show-toplevel").stdout).strip())
@@ -215,10 +206,10 @@ def main():
            check=False).returncode == 0:
         die("a merge is in progress; resolve and commit it first")
 
-    tag_source = "given"
+    tag_source = ""
     if args.tag is None:
         args.tag = find_tag()
-        tag_source = "from git describe"
+        tag_source = ", from git describe"
 
     if git("rev-parse", "--verify", "--quiet", args.tag + "^{commit}",
            check=False).returncode != 0:
@@ -237,24 +228,27 @@ def main():
 
     upstream = ls_tree(args.tag)
     head = ls_tree("HEAD")
-    patterns = load_shared_paths(head)
+    shared_paths = load_shared_paths(head)
 
-    collapsed, shared_identical, differing = [], [], []
+    collapsed, owned_differing, shared_differing = [], [], 0
     for path, (mode, sha) in upstream.items():
-        shared = is_shared(path, patterns)
+        shared = is_shared(path, shared_paths)
         if path not in head:
-            differing.append(("D", path, shared))
+            status = "D"
         elif head[path] == (mode, sha):
-            if path == GITATTRIBUTES:
-                continue
-            (shared_identical if shared else collapsed).append(path)
+            if path != GITATTRIBUTES and not shared:
+                collapsed.append(path)
+            continue
         elif kind(head[path][0]) != kind(mode):
-            differing.append(("T", path, shared))
+            status = "T"
         else:
-            differing.append(("M", path, shared))
+            status = "M"
+        if shared:
+            shared_differing += 1
+        else:
+            owned_differing.append((status, path))
 
-    entries = build_entries(collapsed, head.keys())
-    block = render_block(args.tag, entries)
+    block = render_block(args.tag, build_entries(collapsed, head.keys()))
     existing = ""
     if os.path.exists(GITATTRIBUTES):
         with open(GITATTRIBUTES, encoding="utf-8", newline="") as f:
@@ -266,39 +260,39 @@ def main():
     def short(rev):
         return decode(git("rev-parse", "--short", rev).stdout).strip()
 
-    print("Compared HEAD (%s) with %s (%s, %s)" % (short("HEAD"), args.tag,
-                                                  short(args.tag), tag_source))
+    print("Compared %s (%s) with %s (%s%s)" % (branch_name(), short("HEAD"),
+                                              args.tag, short(args.tag),
+                                              tag_source))
     print("Shared paths from %s: %s" % (SHARED_PATHS_FILE,
-                                        ", ".join(patterns) or "(none)"))
+                                        ", ".join(shared_paths) or "(none)"))
     print()
-    print("Files which differ from %s: %d" % (args.tag, len(differing)))
-    if differing:
-        print("  (status : M/D/T modified/deleted/type-change; S: shared; path; last site commit, +N others)")
+    if owned_differing:
+        print("%s from %s" % (plural(len(owned_differing),
+                                     "upstream-owned file differs",
+                                     "upstream-owned files differ"), args.tag))
         print("  (view   : git diff %s HEAD -- PATH)" % args.tag)
-        print("  (history: git log --format='%%h %%s' %s..HEAD -- PATH)"
-              % args.tag)
+        print("  (history: git log --format='%%h %%s' %s..HEAD -- PATH)" % args.tag)
         print("  (reset  : git checkout %s -- PATH)" % args.tag)
-        width = max(len(path) for _, path, _ in differing)
-    for status, path, shared in sorted(differing, key=lambda x: x[1]):
-        info = commit_summary(site_commits(args.tag, path))
-        print("  %s  %s  %-*s   %s" % (status, "S" if shared else " ",
-                                        width, path, info))
+        width = max(len(s) for s in STATUS.values())
+        for status, path in sorted(owned_differing, key=lambda x: x[1]):
+            print("%-*s  %s" % (width, STATUS[status], path))
+    else:
+        print("No upstream-owned files differ from %s" % args.tag)
+    if shared_differing:
+        print()
+        print("%s (expected, not listed)"
+              % plural(shared_differing, "shared file also differs",
+                       "shared files also differ"))
     print()
-    print("Collapsed in PR/MR diffs: %d files identical to %s (%d entries)"
-          % (len(collapsed), args.tag, len(entries)))
-    print("Not collapsed (shared, identical to %s): %d files"
-          % (args.tag, len(shared_identical)))
-    for path in sorted(shared_identical):
-        print("  %s" % path)
-
+    print("%s %s: %s identical to %s marked to collapse in PR diffs"
+          % (GITATTRIBUTES, "updated" if changed else "unchanged",
+             plural(len(collapsed), "file", "files"), args.tag))
     if changed:
         with open(GITATTRIBUTES, "w", encoding="utf-8", newline="") as f:
             f.write(new)
-        print("%s: updated - commit it with this change" % GITATTRIBUTES)
-    else:
-        print("%s: unchanged" % GITATTRIBUTES)
+        print("Commit %s to this branch for the PR to use it." % GITATTRIBUTES)
 
-    if args.diff and differing:
+    if args.diff and (owned_differing or shared_differing):
         print()
         sys.stdout.flush()
         subprocess.run(["git", "--no-pager", "diff", "--no-renames",
