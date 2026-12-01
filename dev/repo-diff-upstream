@@ -2,24 +2,30 @@
 """
 repo-diff-upstream [TAG]
 
-Report upstream-owned files which differ from the upstream TAG and collapse
-diffs of files identical to upstream.
+Help review changes introduced by upgrading a forked site repository to a new
+upstream appliance version.
 
-Run in a site fork after merging an upstream release tag and committing the
+Run this in repository after merging an upstream release tag and committing the
 merge. If TAG is not given, the nearest tag matching 'v*' reachable from HEAD
-is used. This compares the committed HEAD with TAG and:
+is used.
 
-1. Updates .gitattributes so that files identical to TAG are marked as
-   generated, which means GitHub and GitLab collapse their diffs by default in
-   PRs/MRs (via the `linguist-generated` and `gitlab-generated` attributes
-   respectively). Diffs are never collapsed for shared files, i.e. files
-   present upstream but which sites are expected to edit, as defined in
-   `.shared-paths`.
+It compares the committed HEAD with TAG and:
+
+1. Updates `.gitattributes` so that files identical to TAG (i.e. unchanged from
+   the upstream version) are marked as generated via the `linguist-generated`
+   and `gitlab-generated` attributes). This makes GitHub and GitLab collapse
+   diffs for these files by default in the update PR/MR, making it easier to
+   review site-specific changes. This file must be commited once updated.
+   
+   Diffs are never collapsed for "shared files", which are files present upstream
+   but which sites are expected to edit, most notably `environments/site/inventory/groups`
+   and `environments/site/tofu/variables.tf`. This ensures that upstream changes
+   to these files remain obvious in the update PR/MR.
 
 2. Reports every upstream-owned file (i.e. present at TAG and not shared)
-   which has been modified, deleted or changed type in HEAD. Files which only
-   exist in HEAD (i.e. site additions) are not reported. Shared files which
-   differ are only counted.
+   which has been altered in HEAD. This helps to identify where the repo is
+   carrying patches to upstream files. Generally these should be refactored into
+   hooks or upstreamed.
 
 `.shared-paths` format: One path per line relative to the repo root, '#'
 comments allowed. Each path is matched literally (no globs) and is either a
