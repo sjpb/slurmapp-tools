@@ -1,0 +1,24 @@
+#!/usr/bin/bash
+# Download, convert and upload a StackHPC Slurm Appliance release image 
+# Usage:
+#   image-pull IMAGE_NAME
+
+set -euo pipefail
+
+image=$1
+echo "Downloading ${image} ..."
+wget --progress=bar -O "${image}.qcow2" "https://leafcloud.store/swift/v1/AUTH_f39848421b2747148400ad8eeae8d536/openhpc-images/${image}"
+
+echo "Converting ..."
+qemu-img convert -O raw "${image}.qcow2" "${image}.raw"
+qemu-img info "${image}.raw"
+
+echo "Uploading ..."
+export OS_CLOUD=openstack
+openstack image create --disk-format raw --file "${image}.raw" "$image"
+
+echo "Cleaning up ..."
+rm "${image}.qcow2"
+rm "${image}.raw"
+
+echo "Done."
